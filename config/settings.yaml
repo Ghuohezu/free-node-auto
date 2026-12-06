@@ -29,11 +29,22 @@ filter_vpn: true
 
 # --- 反向删除 / sources.txt 维护 ---
 # 是否在每次清洗后自动维护 config/sources.txt（自维护节点池）：
-# - 删除：订阅 URL、base64 块（已抓取/解码完毕）、无法连接的节点、
+# - 删除：base64 块（已解码完毕）、无法连接的节点、
 #   纯净度高于 purity_split 的节点、命中黑名单/风险的节点
 # - 写回：纯净度 <= purity_split 的节点、可达但未知（无检测结果）的节点
 # - 保留：注释、空行、无法解析的行（按未知处理）
 reverse_delete_sources: true
+
+# 是否在清洗后保留 sources.txt 中的订阅 URL
+# true  = 每轮继续抓取订阅补充新节点，节点池可持续运转（推荐）
+# false = 首次抓取后删除 URL，池子只靠存量节点自我淘汰，会逐渐枯竭
+keep_source_urls: true
+
+# 仅单个数据源成功时是否降级输出
+# true  = ippure 或 ipapi 单独可用时仍输出低风险节点（标注"单源"，
+#         不冒充双源校验结论），避免单一数据源故障导致零输出、自动化全红
+# false = 严格模式，只有双源一致的节点才输出
+allow_single_source_fallback: true
 
 # 被维护的源文件路径
 sources_file: config/sources.txt

@@ -192,7 +192,7 @@ def test_purity_split():
 
 
 def test_rebuild_sources():
-    """sources.txt 自维护：URL/base64/死/脏节点删除，纯净/未知写回"""
+    """sources.txt 自维护：base64/死/脏节点删除，纯净/未知写回；URL 按开关保留"""
     import tempfile
     settings = cn.load_settings()
     tmpdir = tempfile.mkdtemp()
@@ -226,8 +226,10 @@ def test_rebuild_sources():
          "raw": "vless://22222222-2222-2222-2222-222222222222@4.4.4.4:443#unknown"},
     ]
     settings["sources_file"] = sp
-    stats = cn.rebuild_sources(results, settings)
 
+    # 关闭 URL 保留：订阅 URL 与 base64 一样在抓取后删除
+    settings["keep_source_urls"] = False
+    stats = cn.rebuild_sources(results, settings)
     with open(sp, encoding="utf-8") as f:
         lines = [l.strip() for l in f if l.strip()]
     check("rebuild 纯净写回(含blob)", sum(1 for l in lines if "1.1.1.1" in l) == 1
@@ -242,7 +244,39 @@ def test_rebuild_sources():
     check("rebuild 未知行保留", any("这不是节点行" in l for l in lines))
     check("rebuild 统计", stats["clean"] == 3 and stats["unknown"] == 1
           and stats["removed"] == 5, str(stats))
+
+    # 开启 URL 保留（自动化默认值）：订阅 URL 原样保留，节点池可持续补充
+    settings["keep_source_urls"] = True
+    with open(sp, "w", encoding="utf-8") as f:
+        f.write(raw)
+    stats_keep = cn.rebuild_sources(results, settings)
+    with open(sp, encoding="utf-8") as f:
+        lines_keep = [l.strip() for l in f if l.strip()]
+    check("rebuild keep_url 保留订阅", any("example.com" in l for l in lines_keep), str(lines_keep))
+    check("rebuild keep_url base64 仍删除", not any("YWJj" in l for l in lines_keep))
+    check("rebuild keep_url 统计", stats_keep["removed"] == 4, str(stats_keep))
     return tmpdir
+
+
+def test_single_source_fallback():
+    """开启降级时单源可输出但不冒充双源校验；关闭降级回到严格模式。"""
+    ipapi_only = {
+        "source": "ipapi", "risk_score": 10, "is_residential": True,
+        "is_datacenter": False, "is_broadcast": None, "is_vpn": False,
+        "country": "美国", "country_code": "US", "source_count": 1,
+        "should_filter": False, "type_verified": False,
+    }
+    check("单源降级可输出", cn.is_output_eligible(ipapi_only, 30))
+    ippure_broadcast = dict(ipapi_only, source="ippure", is_broadcast=True)
+    check("单源明确广播拒绝", not cn.is_output_eligible(ippure_broadcast, 30))
+    ippure_ok = dict(ipapi_only, source="ippure", country="", country_code="US",
+                     is_broadcast=False)
+    check("单源仅国家代码可输出", cn.is_output_eligible(ippure_ok, 30))
+    no_region = dict(ipapi_only, country="", country_code="")
+    check("单源缺地区拒绝", not cn.is_output_eligible(no_region, 30))
+    check("关闭降级后单源拒绝",
+          not cn.is_output_eligible(ipapi_only, 30, allow_fallback=False))
+    check("降级开关默认开启", cn.load_settings()["allow_single_source_fallback"] is True)
 
 
 def test_clash_yaml_conversion():
@@ -461,6 +495,7 @@ def main():
     asyncio.run(test_partial_source_cache())
     test_ippure_payload()
     test_output_rename_and_node_file()
+    test_single_source_fallback()
 
     print()
     print(f"通过 {len(PASSED)} / 失败 {len(FAILED)}")

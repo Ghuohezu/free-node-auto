@@ -6,6 +6,7 @@ import os
 import re
 import socket
 import ssl
+import sys
 from contextlib import asynccontextmanager
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import quote, unquote, urlencode
@@ -36,6 +37,10 @@ DEFAULT_SETTINGS = {
     "filter_vpn": True,
     "filter_blacklist": True,
     "reverse_delete_sources": True,
+    # 仅单个数据源成功时降级输出（标注"单源"，不冒充双源校验结论）
+    "allow_single_source_fallback": True,
+    # 清洗后保留 sources.txt 中的订阅 URL，让节点池每轮都能补充新节点
+    "keep_source_urls": True,
     "sources_file": "config/sources.txt",
     "node_file": "config/Node file",
     "sources": ["ippure", "ipapi"],
@@ -467,6 +472,12 @@ class IPPureSource(IPSource):
         self._page_semaphore = asyncio.Semaphore(
             max(1, min(4, int(settings["concurrency"])))
         )
+        # 失败原因统计：区分 Cloudflare 拦截、Chromium 启动失败、超时等
+        self.failure_stats: Dict[str, int] = {}
+
+    def _record_failure(self, reason: str) -> None:
+        key = reason[:80]
+        self.failure_stats[key] = self.failure_stats.get(key, 0) + 1
 
     @staticmethod
     def parse_payload(ip: str, basic: Dict, risk: Dict) -> Optional[Dict]:
@@ -541,6 +552,8 @@ class IPPureSource(IPSource):
             try:
                 self._browser = await self._playwright.chromium.launch(
                     headless=True,
+                    # 降低自动化特征，减少被 Cloudflare 之类的防护拦截的概率
+                    args=["--disable-blink-features=AutomationControlled"],
                     proxy={"server": proxy} if proxy else None,
                 )
             except Exception:
@@ -557,7 +570,18 @@ class IPPureSource(IPSource):
             page = None
             try:
                 browser = await self._get_browser()
-                page = await browser.new_page()
+                page = await browser.new_page(
+                    # 无头 Chromium 默认 UA 含 HeadlessChrome，是明显的 bot 特征
+                    user_agent=(
+                        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                    ),
+                    locale="zh-CN",
+                )
+                await page.add_init_script(
+                    "Object.defineProperty(navigator, 'webdriver', "
+                    "{get: () => undefined});"
+                )
                 timeout = max(30, int(self.settings["request_timeout"])) * 1000
                 basic_path = f"/api/info/ip-basic/{ip}"
                 risk_path = f"/api/info/ip-risk/{ip}"
@@ -581,15 +605,35 @@ class IPPureSource(IPSource):
                             timeout=timeout,
                         )
                         if response is None or response.status != 200:
+                            # 403/503 多为 Cloudflare 拦截或站点限流
+                            self._record_failure(
+                                f"页面 HTTP {response.status if response else 'none'}"
+                            )
                             return None
                 basic_response = await basic_wait.value
                 risk_response = await risk_wait.value
                 if basic_response.status != 200 or risk_response.status != 200:
+                    self._record_failure(
+                        f"API HTTP {basic_response.status}/{risk_response.status}"
+                    )
                     return None
                 basic = await basic_response.json()
                 risk = await risk_response.json()
-                return self.parse_payload(ip, basic, risk)
-            except Exception:
+                message = ""
+                for payload in (basic, risk):
+                    if isinstance(payload, dict) and payload.get("ok") is not True:
+                        message = str(payload.get("message") or "ok=false")
+                        break
+                if message:
+                    # 例如配额用尽：The quota is exhausted, come back tomorrow
+                    self._record_failure(f"API 拒绝({message})")
+                    return None
+                payload = self.parse_payload(ip, basic, risk)
+                if payload is None:
+                    self._record_failure("payload 不完整或字段变更")
+                return payload
+            except Exception as exc:
+                self._record_failure(f"{type(exc).__name__}: {str(exc)}")
                 return None
             finally:
                 if page is not None:
@@ -600,6 +644,14 @@ class IPPureSource(IPSource):
 
     async def close(self):
         async with self._page_semaphore:
+            if self.failure_stats:
+                summary = ", ".join(
+                    f"{key} x{count}"
+                    for key, count in sorted(
+                        self.failure_stats.items(), key=lambda kv: -kv[1]
+                    )
+                )
+                print(f"🔍 ippure 失败统计: {summary}")
             if self._browser is not None:
                 try:
                     await self._browser.close()
@@ -718,6 +770,9 @@ def merge_ip_results(results: List[Dict]) -> Optional[Dict]:
     )
     merged["country"] = str(geo_source.get("country") or "").strip()
     merged["country_code"] = str(geo_source.get("country_code") or "").upper()
+    # 仅 ippure 成功时没有中文地区名，用国家代码兜底，保证降级输出仍有地区可用
+    if not merged["country"] and merged["country_code"]:
+        merged["country"] = merged["country_code"]
     country_codes = {
         str(r.get("country_code")).upper() for r in valid if r.get("country_code")
     }
@@ -841,6 +896,9 @@ class NodeProcessor:
         src = "❓"
         if info.get("is_broadcast") is not None:
             src = "广播" if info.get("is_broadcast") else "原生"
+        elif info.get("source_count") == 1:
+            # 单源降级：ip-api 不提供原生结论，不得冒充双源校验
+            src = "单源"
         emoji = purity_emoji(info.get("risk_score"))
         return emoji, attr, src
 
@@ -1131,8 +1189,10 @@ def rebuild_sources(results: List[Dict], settings: Dict) -> Dict:
     - 纯净度 <= purity_split 的节点（含从订阅 URL/base64 解码出来的）
     - 可达但未知（无检测结果）的节点
     删除：
-    - 订阅 URL、base64 块（已抓取/解码完毕）
-    - 无法连接的节点、纯净度高于 purity_split 的节点、命中黑名单/风险的节点
+    - base64 块（已解码完毕）、无法连接的节点、纯净度高于 purity_split 的节点、
+      命中黑名单/风险的节点
+    - 订阅 URL 仅在 keep_source_urls 关闭时删除；默认保留，让节点池每轮
+      都能从订阅补充新节点，避免存量节点自我淘汰后池子枯竭
     保留：注释、空行、无法解析的行（按未知处理）
     返回统计字典。
     """
@@ -1164,7 +1224,13 @@ def rebuild_sources(results: List[Dict], settings: Dict) -> Dict:
                     preamble.append(line)
                     continue
                 low = stripped.lower()
-                if low.startswith(("http://", "https://")) or is_base64_block(stripped):
+                if low.startswith(("http://", "https://")):
+                    if settings.get("keep_source_urls", True):
+                        preamble.append(line)
+                    else:
+                        removed += 1
+                    continue
+                if is_base64_block(stripped):
                     removed += 1
                     continue
                 node = parse_node(stripped, protocols)
@@ -1189,31 +1255,45 @@ def rebuild_sources(results: List[Dict], settings: Dict) -> Dict:
     return {"clean": len(keep_clean), "unknown": len(keep_unknown), "removed": removed}
 
 
-def is_output_eligible(record: Dict, split: int) -> bool:
-    """只有双源一致、明确原生且地区可用的低风险节点才允许输出。"""
+def is_output_eligible(record: Dict, split: int, allow_fallback: bool = True) -> bool:
+    """双源一致、明确原生且地区可用的低风险节点才输出。
+
+    开启降级（allow_fallback）时，单源成功且低风险的节点也可输出，
+    但必须满足：未命中过滤规则、属性明确、地区可用、未明确判定为广播。
+    """
     try:
         clean = record.get("risk_score") is not None and int(record["risk_score"]) <= split
     except (TypeError, ValueError):
         clean = False
-    return bool(
-        clean
-        and not record.get("should_filter")
-        and record.get("type_verified")
-        and record.get("is_broadcast") is False
-        and (record.get("is_residential") or record.get("is_datacenter"))
-        and str(record.get("country") or "").strip()
+    if not clean or record.get("should_filter"):
+        return False
+    if not (record.get("is_residential") or record.get("is_datacenter")):
+        return False
+    region = (
+        str(record.get("country") or "").strip()
+        or str(record.get("country_code") or "").strip()
     )
+    if not region:
+        return False
+    if record.get("type_verified"):
+        return record.get("is_broadcast") is False
+    if allow_fallback and record.get("source_count") == 1:
+        return record.get("is_broadcast") is not True
+    return False
 
 
-def build_outputs(results: List[Dict], split: int) -> Tuple[List[str], List[str]]:
+def build_outputs(results: List[Dict], split: int, allow_fallback: bool = True) -> Tuple[List[str], List[str]]:
     """按真实检测地区重新命名，并用序号避免同地区节点重名。"""
     home_nodes = []
     dc_nodes = []
     location_counts = {}
     for record in results:
-        if not is_output_eligible(record, split):
+        if not is_output_eligible(record, split, allow_fallback):
             continue
-        country = str(record["country"]).strip()
+        country = (
+            str(record.get("country") or "").strip()
+            or str(record.get("country_code") or "").strip()
+        )
         location_counts[country] = location_counts.get(country, 0) + 1
         display_name = f"{record['label']} {country} {location_counts[country]:02d}"
         record["display_name"] = display_name
@@ -1239,17 +1319,20 @@ def rebuild_node_file(results: List[Dict], settings: Dict) -> Dict:
     if not isinstance(proxies, list):
         raise ValueError(f"{path} 中缺少有效的 proxies 列表")
 
-    if proxies and results and not any(r.get("type_verified") for r in results):
-        raise RuntimeError("本轮没有节点完成双源校验，为避免 API 故障误清空，拒绝回写 Node file")
+    split = settings["purity_split"]
+    allow_fallback = bool(settings.get("allow_single_source_fallback", True))
+    if proxies and results and not any(
+        is_output_eligible(r, split, allow_fallback) for r in results
+    ):
+        raise RuntimeError("本轮没有任何可输出节点，为避免 API 故障误清空，拒绝回写 Node file")
 
     result_by_raw = {r.get("raw"): r for r in results if r.get("raw")}
-    split = settings["purity_split"]
     kept = []
     seen = set()
     for proxy in proxies:
         raw = clash_proxy_to_uri(proxy)
         record = result_by_raw.get(raw)
-        if not raw or raw in seen or not record or not is_output_eligible(record, split):
+        if not raw or raw in seen or not record or not is_output_eligible(record, split, allow_fallback):
             continue
         seen.add(raw)
         cleaned = dict(proxy)
@@ -1336,8 +1419,10 @@ async def main():
     os.makedirs("output", exist_ok=True)
 
     # 输出条件不变：风险分 <= split，分住宅/机房；另加双源、原生和地区校验。
+    # 开启降级时，单源成功的低风险节点也可输出（标注"单源"）。
     split = settings["purity_split"]
-    home_nodes, dc_nodes = build_outputs(results, split)
+    allow_fallback = bool(settings.get("allow_single_source_fallback", True))
+    home_nodes, dc_nodes = build_outputs(results, split, allow_fallback)
 
     with open(HOME_OUTPUT, "w", encoding="utf-8") as f:
         for node in home_nodes:
@@ -1373,4 +1458,7 @@ if __name__ == "__main__":
     try:
         asyncio.run(main())
     except Exception as e:
+        # 必须以非零退出码结束，让 GitHub Actions 在 Clean Nodes 步骤就
+        # 展示真实失败原因，而不是把失败推迟到输出校验阶段
         print(f"❌ 未捕获异常: {e}")
+        sys.exit(1)
