@@ -94,6 +94,18 @@ request_timeout: 8
 # 快速失败降级为单源，防止上百个 IP 各耗满超时拖垮 Actions 30 分钟预算
 ippure_page_timeout: 15
 
+# ippure 单 IP 全流程硬上限（秒）：覆盖 new_page/close/json 等无内建
+# 超时的浏览器调用，挂起时强制释放页面槽位，防止清洗管线死锁
+ippure_total_timeout: 45
+
+# 单节点清洗硬上限（秒）：兜住所有未被内层超时覆盖的挂起
+node_timeout: 180
+
+# 清洗整体看门狗（秒）：超过后剩余节点按未知处理并直接进入产出阶段。
+# GitHub Actions job 有 timeout-minutes 硬上限（当前 50 分钟），
+# 看门狗必须小于它减去安装/探测/产出/提交的开销
+clean_watchdog_seconds: 2100
+
 # 各数据源的请求速率上限（次/分钟），防止被限流
 rate:
   ippure: 25

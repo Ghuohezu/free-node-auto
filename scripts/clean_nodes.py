@@ -477,6 +477,9 @@ class IPPureSource(IPSource):
         )
         # 失败原因统计：区分 Cloudflare 拦截、Chromium 启动失败、超时等
         self.failure_stats: Dict[str, int] = {}
+        # 单 IP 全流程硬上限：new_page/close/json 等无内建超时的调用也被兜住
+        self.total_budget = max(25, int(settings.get("ippure_total_timeout", 45)))
+        self._consecutive_timeouts = 0
 
     def _record_failure(self, reason: str) -> None:
         key = reason[:80]
@@ -534,6 +537,22 @@ class IPPureSource(IPSource):
             "source": "ippure",
         }
 
+    async def _restart_browser(self):
+        """浏览器疑似卡死时强制重建：全部关闭调用限时，防止再挂起。"""
+        async with self._browser_lock:
+            browser, self._browser = self._browser, None
+            if self._playwright is not None:
+                if browser is not None:
+                    try:
+                        await asyncio.wait_for(browser.close(), timeout=8)
+                    except Exception:
+                        pass
+                try:
+                    await asyncio.wait_for(self._playwright.stop(), timeout=8)
+                except Exception:
+                    pass
+                self._playwright = None
+
     async def _get_browser(self):
         async with self._browser_lock:
             if self._browser is not None and self._browser.is_connected():
@@ -546,18 +565,23 @@ class IPPureSource(IPSource):
                     "并运行 python -m playwright install --with-deps chromium"
                 ) from exc
 
-            self._playwright = await async_playwright().start()
+            self._playwright = await asyncio.wait_for(
+                async_playwright().start(), timeout=30
+            )
             proxy = (
                 self.settings.get("browser_proxy")
                 or os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
                 or os.environ.get("HTTP_PROXY") or os.environ.get("http_proxy")
             )
             try:
-                self._browser = await self._playwright.chromium.launch(
-                    headless=True,
-                    # 降低自动化特征，减少被 Cloudflare 之类的防护拦截的概率
-                    args=["--disable-blink-features=AutomationControlled"],
-                    proxy={"server": proxy} if proxy else None,
+                self._browser = await asyncio.wait_for(
+                    self._playwright.chromium.launch(
+                        headless=True,
+                        # 降低自动化特征，减少被 Cloudflare 之类的防护拦截的概率
+                        args=["--disable-blink-features=AutomationControlled"],
+                        proxy={"server": proxy} if proxy else None,
+                    ),
+                    timeout=60,
                 )
             except Exception:
                 await self._playwright.stop()
@@ -567,6 +591,29 @@ class IPPureSource(IPSource):
 
     async def check(self, session, ip: str) -> Optional[Dict]:
         # 复用一个浏览器进程；每个 IP 使用独立页面，最多并发 4 页。
+        # 整个页面流程套硬性总超时：new_page/close 等调用一旦挂起（Actions
+        # 环境的 Cloudflare 质询、渲染器卡死等）也能在预算内释放信号量，
+        # 否则 4 个页面槽位被逐个占死后整条清洗管线死锁。
+        try:
+            payload = await asyncio.wait_for(
+                self._check_page(ip), timeout=self.total_budget
+            )
+            self._consecutive_timeouts = 0
+            return payload
+        except asyncio.TimeoutError:
+            self._consecutive_timeouts += 1
+            self._record_failure(f"总超时(>{self.total_budget}s)")
+            if self._consecutive_timeouts >= 8:
+                self._record_failure("连续超时，重启浏览器")
+                await self._restart_browser()
+                self._consecutive_timeouts = 0
+            return None
+        except Exception as exc:
+            self._consecutive_timeouts = 0
+            self._record_failure(f"{type(exc).__name__}: {str(exc)}")
+            return None
+
+    async def _check_page(self, ip: str) -> Optional[Dict]:
         async with self._page_semaphore:
             async with self.limiter.acquire():
                 pass
@@ -645,7 +692,8 @@ class IPPureSource(IPSource):
             finally:
                 if page is not None:
                     try:
-                        await page.close()
+                        # close 也可能卡住（页面仍在加载/渲染器僵死），限时释放
+                        await asyncio.wait_for(page.close(), timeout=5)
                     except Exception:
                         pass
 
@@ -661,13 +709,13 @@ class IPPureSource(IPSource):
                 print(f"🔍 ippure 失败统计: {summary}")
             if self._browser is not None:
                 try:
-                    await self._browser.close()
+                    await asyncio.wait_for(self._browser.close(), timeout=10)
                 except Exception:
                     pass
                 self._browser = None
             if self._playwright is not None:
                 try:
-                    await self._playwright.stop()
+                    await asyncio.wait_for(self._playwright.stop(), timeout=10)
                 except Exception:
                     pass
                 self._playwright = None
@@ -884,8 +932,12 @@ class NodeProcessor:
         if host in self.dns_cache:
             return self.dns_cache[host]
         try:
-            infos = await loop.getaddrinfo(host, None, family=socket.AF_INET,
-                                            proto=socket.IPPROTO_TCP)
+            # getaddrinfo 无内建超时；解析器黑洞时逐个拖死整批节点
+            infos = await asyncio.wait_for(
+                loop.getaddrinfo(host, None, family=socket.AF_INET,
+                                 proto=socket.IPPROTO_TCP),
+                timeout=10,
+            )
             ip = infos[0][4][0]
         except Exception:
             ip = None
@@ -1033,6 +1085,13 @@ class NodeProcessor:
                     return await self.process_one(node, session, loop)
 
             tasks = [asyncio.create_task(worker(node)) for node in nodes]
+            # 看门狗：超过预算后剩余节点按未知处理，保证在 job 超时前
+            # 一定走到产出与写库阶段，而不是被 Actions 半路掐死。
+            watchdog = int(self.settings.get("clean_watchdog_seconds", 0))
+            deadline = loop.time() + watchdog if watchdog > 0 else None
+            # 单节点硬上限：兜住任何未被内层超时覆盖的挂起
+            node_budget = max(30, int(self.settings.get("node_timeout", 180)))
+
             for idx, (node, task) in enumerate(zip(nodes, tasks), 1):
                 if idx % 25 == 0 or idx == len(nodes):
                     print(f"  处理中: {idx}/{len(nodes)}", end="\r", flush=True)
@@ -1042,8 +1101,44 @@ class NodeProcessor:
                 else:
                     self.stats["domain_only"] += 1
 
+                if deadline is not None and loop.time() > deadline:
+                    remaining = len(nodes) - (idx - 1)
+                    print(
+                        f"\n⏰ 清洗看门狗触发 (>{watchdog}s)：剩余 {remaining} 个节点按未知处理",
+                        flush=True,
+                    )
+                    for pending in tasks[idx - 1:]:
+                        pending.cancel()
+                    for rest in nodes[idx - 1:]:
+                        self.results.append({
+                            "protocol": rest.protocol, "remark": rest.remark,
+                            "host": rest.host, "port": rest.port, "ip": "❓",
+                            "risk_score": None, "emoji": "❓", "attr": "未知",
+                            "ip_src": "未知", "source": "", "country": "",
+                            "should_filter": False, "filter_reason": "清洗超时",
+                            "risk_level": "UNKNOWN", "label": "",
+                            "fraud_score": None, "is_vpn": False,
+                            "is_residential": None, "is_datacenter": None,
+                            "is_broadcast": None, "shared_users": None,
+                            "out": rest.raw, "raw": rest.raw,
+                        })
+                    break
+
                 try:
-                    labeled, record = await task
+                    labeled, record = await asyncio.wait_for(task, node_budget)
+                except asyncio.TimeoutError:
+                    print(f"\n⚠️ 节点处理超时({node_budget}s): {node.remark[:60]}")
+                    record = {
+                        "protocol": node.protocol, "remark": node.remark, "host": node.host,
+                        "port": node.port, "ip": "❓", "risk_score": None, "emoji": "❓",
+                        "attr": "未知", "ip_src": "未知", "source": "", "country": "",
+                        "should_filter": False, "filter_reason": "节点处理超时",
+                        "risk_level": "UNKNOWN", "label": "", "fraud_score": None,
+                        "is_vpn": False, "is_residential": None, "is_datacenter": None,
+                        "is_broadcast": None, "shared_users": None,
+                        "out": node.raw, "raw": node.raw,
+                    }
+                    labeled = node.raw
                 except Exception as e:
                     print(f"\n⚠️ 处理节点失败: {str(e)[:120]}")
                     record = {

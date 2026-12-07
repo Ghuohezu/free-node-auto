@@ -19,6 +19,10 @@ jobs:
     # 抓取+探测+双源检测在 Actions 出口 IP 上明显慢于本地，
     # ippure 页面流程最坏 15s/IP（4 并发），加限流与探测需要充足余量
     timeout-minutes: 50
+    env:
+      # Actions 下 stdout 是管道，Python 默认块缓冲会让清洗进度延迟几
+      # 分钟才落日志；改为无缓冲便于实时观察卡在哪一步
+      PYTHONUNBUFFERED: '1'
 
     steps:
       - name: Checkout
