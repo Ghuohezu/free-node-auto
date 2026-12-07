@@ -89,6 +89,11 @@ concurrency: 16
 # 单个 HTTP 请求超时（秒）
 request_timeout: 8
 
+# ippure 无头浏览器单页超时（秒）
+# 站点正常时签名 API 3-6 秒内返回；被 Cloudflare 拦截或站点变慢时
+# 快速失败降级为单源，防止上百个 IP 各耗满超时拖垮 Actions 30 分钟预算
+ippure_page_timeout: 15
+
 # 各数据源的请求速率上限（次/分钟），防止被限流
 rate:
   ippure: 25

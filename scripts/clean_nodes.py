@@ -55,6 +55,9 @@ DEFAULT_SETTINGS = {
     ],
         "concurrency": 16,
     "request_timeout": 8,
+    # ippure 无头浏览器单页超时（秒）：站点正常时签名 API 3-6 秒内返回，
+    # 超时即视为该次查询失败并降级，防止拖垮整体耗时预算
+    "ippure_page_timeout": 15,
     "dns_timeout": 5,
     "rate": {
         "ippure": 25,
@@ -582,7 +585,11 @@ class IPPureSource(IPSource):
                     "Object.defineProperty(navigator, 'webdriver', "
                     "{get: () => undefined});"
                 )
-                timeout = max(30, int(self.settings["request_timeout"])) * 1000
+                # 页面级超时必须远小于整体预算：站点被拦截/变慢时快速失败，
+                # 让该 IP 降级为单源结果，避免上百个 IP 各耗 30s 拖垮整个 job
+                timeout = (
+                    max(8, int(self.settings.get("ippure_page_timeout", 15))) * 1000
+                )
                 basic_path = f"/api/info/ip-basic/{ip}"
                 risk_path = f"/api/info/ip-risk/{ip}"
 
