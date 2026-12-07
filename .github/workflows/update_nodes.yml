@@ -13,12 +13,12 @@ concurrency:
   group: update-nodes
   cancel-in-progress: true
 
-  jobs:
-    update:
-      runs-on: ubuntu-latest
-      # 抓取+探测+双源检测在 Actions 出口 IP 上明显慢于本地，
-      # ippure 页面流程最坏 15s/IP（4 并发），加限流与探测需要充足余量
-      timeout-minutes: 50
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    # 抓取+探测+双源检测在 Actions 出口 IP 上明显慢于本地，
+    # ippure 页面流程最坏 15s/IP（4 并发），加限流与探测需要充足余量
+    timeout-minutes: 50
 
     steps:
       - name: Checkout
