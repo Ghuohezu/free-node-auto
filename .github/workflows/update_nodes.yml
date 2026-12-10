@@ -1,17 +1,21 @@
 name: Update Free Nodes
 
 on:
+  push:
+    branches:
+      - main
   workflow_dispatch:
   schedule:
-    # 每6小时运行一次
-    - cron: "0 */6 * * *"
+    # 每6小时运行一次，避开整点高峰
+    - cron: "17 */6 * * *"
 
 permissions:
   contents: write
 
 concurrency:
   group: update-nodes
-  cancel-in-progress: true
+  # 不因手动触发或新提交而取消正在执行的抓取/清洗任务
+  cancel-in-progress: false
 
 jobs:
   update:
@@ -79,12 +83,6 @@ jobs:
           dc=$(wc -l < output/datacenter_nodes.txt)
           echo "校验节点数量: 家宽=$home 机房=$dc"
           test "$((home + dc))" -gt 0
-
-      - name: Sync repository
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git pull --rebase origin main || true
 
       - name: Commit and Push
         uses: stefanzweifel/git-auto-commit-action@v6
