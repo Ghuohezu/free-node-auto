@@ -1,17 +1,28 @@
 name: Update Free Nodes
 
 on:
+  push:
+    branches:
+      - main
+    # 自动提交只更新 output/ 与 sources.txt，不触发重复抓取；代码/配置变更才触发
+    paths:
+      - ".github/workflows/**"
+      - "scripts/**"
+      - "requirements.txt"
+      - "config/settings.yaml"
+      - "config/Node file"
   workflow_dispatch:
   schedule:
-    # 每6小时运行一次
-    - cron: "0 */6 * * *"
+    # 每6小时运行一次，避开整点高峰
+    - cron: "17 */6 * * *"
 
 permissions:
   contents: write
 
 concurrency:
   group: update-nodes
-  cancel-in-progress: true
+  # 不因手动触发或新提交而取消正在执行的抓取/清洗任务
+  cancel-in-progress: false
 
 jobs:
   update:
@@ -84,7 +95,9 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git pull --rebase origin main || true
+          # 清洗结果尚未提交，必须使用 --autostash；同步失败必须让任务明确失败
+          git fetch origin main
+          git pull --rebase --autostash origin main
 
       - name: Commit and Push
         uses: stefanzweifel/git-auto-commit-action@v6
@@ -96,5 +109,3 @@ jobs:
             output/*
             config/sources.txt
             config/Node file
-          skip_checkout: true
-          create_parent_directories: true

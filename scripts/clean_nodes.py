@@ -1068,7 +1068,7 @@ class NodeProcessor:
         self.stats["total"] = len(nodes)
         sem = asyncio.Semaphore(max(1, self.settings["concurrency"]))
         loop = asyncio.get_event_loop()
-        connector = aiohttp.TCPConnector(limit=max(1, self.settings["concurrency"]), ssl=False)
+        connector = aiohttp.TCPConnector(limit=max(1, self.settings["concurrency"]))
         headers = {"User-Agent": self.settings["user_agent"]}
         final_nodes: List[str] = []
         risky_nodes: List[str] = []
@@ -1479,8 +1479,9 @@ async def main():
 
     print(f"📝 发现节点: {len(nodes)} 个")
     if not nodes:
-        print("⚠️ 未找到任何节点，请检查输入文件")
-        return
+        raise RuntimeError(
+            "原始文件中没有可识别节点；为避免误用旧输出或覆盖订阅结果，已中止本轮任务"
+        )
 
     dead_hostport: set = set()
     if settings.get("probe_reachability"):
@@ -1498,6 +1499,10 @@ async def main():
 
         await asyncio.gather(*[_probe_one(n) for n in nodes])
         nodes = alive
+        if not nodes:
+            raise RuntimeError(
+                "可达性探测后没有存活节点；保留上一轮输出，不执行清空或回写"
+            )
         dead_hostport = {(node.host.lower(), str(node.port)) for node, _ in dead}
         print(f"  🚫 不可达节点: {len(dead)}", flush=True)
 
@@ -1525,6 +1530,10 @@ async def main():
     split = settings["purity_split"]
     allow_fallback = bool(settings.get("allow_single_source_fallback", True))
     home_nodes, dc_nodes = build_outputs(results, split, allow_fallback)
+    if not (home_nodes or dc_nodes):
+        raise RuntimeError(
+            "本轮没有满足输出条件的节点；保留上一轮订阅文件和 sources.txt，避免空结果覆盖"
+        )
 
     with open(HOME_OUTPUT, "w", encoding="utf-8") as f:
         for node in home_nodes:
