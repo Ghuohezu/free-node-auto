@@ -15,6 +15,7 @@ except Exception:
 SOURCES = "config/sources.txt"
 NODE_FILE = "config/Node file"
 OUTPUT = "output/raw_nodes.txt"
+MAX_SOURCE_BYTES = 5 * 1024 * 1024  # 单个订阅源最多读取 5 MiB，避免异常响应耗尽内存
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) node-fetcher/2.0",
@@ -155,13 +156,23 @@ def main():
                 continue
 
             print(f"抓取 URL: {src}")
-            resp = requests.get(
-                src, headers=HEADERS, timeout=30,
+            with requests.get(
+                src, headers=HEADERS, timeout=(10, 25),
                 allow_redirects=True, stream=True
-            )
-            text = unquote(resp.text)
-            print(f"  状态: {resp.status_code} 长度: {len(text)}")
-            ingest_text(chunks, text)
+            ) as resp:
+                resp.raise_for_status()
+                body = bytearray()
+                for block in resp.iter_content(chunk_size=64 * 1024):
+                    if not block:
+                        continue
+                    if len(body) + len(block) > MAX_SOURCE_BYTES:
+                        raise ValueError(
+                            f"订阅响应超过 {MAX_SOURCE_BYTES // (1024 * 1024)} MiB 限制，已停止读取"
+                        )
+                    body.extend(block)
+                text = unquote(body.decode(resp.encoding or "utf-8", errors="replace"))
+                print(f"  状态: {resp.status_code} 长度: {len(text)}")
+                ingest_text(chunks, text)
 
         except Exception as e:
             print(f"  失败: {e}")
@@ -179,6 +190,11 @@ def main():
                 continue
             seen.add(line)
             nodes.append(line)
+
+    if not nodes:
+        raise RuntimeError(
+            "没有抓取到任何可识别节点；为避免把空结果覆盖到仓库，已中止本轮任务"
+        )
 
     with open(OUTPUT, "w", encoding="utf-8") as f:
         for node in nodes:
