@@ -4,6 +4,13 @@ on:
   push:
     branches:
       - main
+    # 自动提交只更新 output/ 与 sources.txt，不触发重复抓取；代码/配置变更才触发
+    paths:
+      - ".github/workflows/**"
+      - "scripts/**"
+      - "requirements.txt"
+      - "config/settings.yaml"
+      - "config/Node file"
   workflow_dispatch:
   schedule:
     # 每6小时运行一次，避开整点高峰
