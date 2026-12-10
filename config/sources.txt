@@ -1,8 +1,5 @@
 # 订阅源（keep_source_urls=true 时每轮保留并重新抓取）
-https://zhuhai.uk/subs/TG-%40dns68-9bd7995b3862.txt
-https://raw.githubusercontent.com/awesome-vpn/awesome-vpn/master/sing-box.json
-https://raw.githubusercontent.com/zhuhaiuk/free-nodes/main/nodes.txt
-https://raw.githubusercontent.com/hello-world-1989/cn-news/main/end-gfw-free
+https://raw.githubusercontent.com/Alex0510/onskr/refs/heads/main/output/nodes.txt
 # --- 以下为历史清洗写回的存量节点 ---
 vmess://ewogICJ2IjogIjIiLAogICJwcyI6ICJ6aHVoYWkudWsgXHVEODNDXHVEREU5XHVEODNDXHVEREVB5b635Zu9IDAxIiwKICAiYWRkIjogIm1peDIuOTk4OTk4LmJlc3QiLAogICJwb3J0IjogIjQ0MyIsCiAgImlkIjogImJmYzg3NmZlLWVjYmMtNGMxMy1hOTY5LTRiNzU3ZTllNzZmYiIsCiAgImFpZCI6ICIwIiwKICAic2N5IjogImF1dG8iLAogICJuZXQiOiAid3MiLAogICJ0eXBlIjogIm5vbmUiLAogICJob3N0IjogInNlcnZlcjEwLjk5NjYzMzgueHl6IiwKICAicGF0aCI6ICIvcnRoaXVnb3lyZXRkc3VpZ2ciLAogICJ0bHMiOiAidGxzIiwKICAic25pIjogInNlcnZlcjEwLjk5NjYzMzgueHl6IiwKICAiYWxwbiI6ICIiLAogICJmcCI6ICIiLAogICJpbnNlY3VyZSI6ICIwIiwKICAidmNuIjogIiIsCiAgInBjcyI6ICIiCn0=
 trojan://bfc876fe-ecbc-4c13-a969-4b757e9e76fb@217.60.240.190:8443?allowInsecure=1&insecure=1&security=tls&sni=nat11.9966338.xyz&type=ws&host=nat11.9966338.xyz&path=%2Fw4e5yh0p945y3#zhuhai.uk%20%F0%9F%87%A9%F0%9F%87%AA%E5%BE%B7%E5%9B%BD%2004
